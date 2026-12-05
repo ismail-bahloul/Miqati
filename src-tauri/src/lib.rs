@@ -4,6 +4,10 @@
 
 mod commands;
 mod config;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+mod linux_tray;
 mod notifier;
 mod tray;
 #[cfg(target_os = "windows")]
@@ -23,7 +27,36 @@ pub struct AppState {
     pub hide_gen: Mutex<u64>,
 }
 
+impl AppState {
+    /// Lock the configuration, recovering from a poisoned mutex.
+    ///
+    /// A panic in an unrelated thread must not take the whole app down: the
+    /// config is only ever replaced wholesale, so the value behind a poisoned
+    /// guard is still safe to read.
+    pub fn cfg(&self) -> std::sync::MutexGuard<'_, config::PrayerConfig> {
+        self.cfg.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lock the show/hide generation counter, recovering from poisoning.
+    pub fn hide_generation(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.hide_gen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 pub fn run() {
+    // GTK cannot position toplevel windows on Wayland, and this widget's whole
+    // behaviour — docking against the taskbar, growing upward from a fixed
+    // bottom-right corner, restoring a dragged position — relies on
+    // `set_position`. Go through XWayland when it is available unless the user
+    // explicitly picked a backend.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("GDK_BACKEND").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && std::env::var_os("DISPLAY").is_some()
+    {
+        std::env::set_var("GDK_BACKEND", "x11");
+    }
+
     let cfg = config::load();
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
@@ -54,17 +87,20 @@ pub fn run() {
         .setup(|app| {
             // Configured language, used for the Rust-side window/menu labels
             // (the webview localizes itself).
-            let lang = app.state::<AppState>().cfg.lock().unwrap().language.clone();
+            let lang = app.state::<AppState>().cfg().language.clone();
 
             // Keep the OS autostart entry in sync with the saved setting.
             use tauri_plugin_autostart::ManagerExt;
-            let autostart = app.state::<AppState>().cfg.lock().unwrap().autostart;
+            let autostart = app.state::<AppState>().cfg().autostart;
             let manager = app.autolaunch();
             if autostart {
                 let _ = manager.enable();
             } else {
                 let _ = manager.disable();
             }
+
+            #[cfg(target_os = "linux")]
+            linux::allow_compact_height(app)?;
 
             tray::build(app)?;
 
@@ -100,13 +136,13 @@ pub fn run() {
             }
 
             // Apply the saved always-on-top preference to the widget window.
-            let always_on_top = app.state::<AppState>().cfg.lock().unwrap().always_on_top;
+            let always_on_top = app.state::<AppState>().cfg().always_on_top;
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
                 let _ = window.set_always_on_top(always_on_top);
             }
 
             // Start hidden in the tray if requested (tray click still shows it).
-            if app.state::<AppState>().cfg.lock().unwrap().start_hidden {
+            if app.state::<AppState>().cfg().start_hidden {
                 if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
                     let _ = window.hide();
                 }

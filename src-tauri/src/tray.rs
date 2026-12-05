@@ -9,13 +9,14 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition};
 use crate::{config, AppState, MAIN_WINDOW};
 
 /// Localized tray-menu labels.
-struct TrayStrings {
-    show: &'static str,
-    reset: &'static str,
-    quit: &'static str,
+#[derive(Clone, Copy)]
+pub(crate) struct TrayStrings {
+    pub(crate) show: &'static str,
+    pub(crate) reset: &'static str,
+    pub(crate) quit: &'static str,
 }
 
-fn tray_strings(lang: &str) -> TrayStrings {
+pub(crate) fn tray_strings(lang: &str) -> TrayStrings {
     match lang {
         "en" => TrayStrings {
             show: "Show / Hide",
@@ -41,6 +42,11 @@ fn tray_strings(lang: &str) -> TrayStrings {
 pub fn apply_tray_menu(app: &tauri::AppHandle, lang: &str) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
 
+    // On Linux the tray may be a StatusNotifierItem we own (see
+    // `linux_tray`), which keeps its own localized labels.
+    #[cfg(target_os = "linux")]
+    crate::linux_tray::set_language(lang);
+
     let t = tray_strings(lang);
     let show = MenuItem::with_id(app, "show", t.show, true, None::<&str>)?;
     let reset = MenuItem::with_id(app, "reset", t.reset, true, None::<&str>)?;
@@ -54,6 +60,31 @@ pub fn apply_tray_menu(app: &tauri::AppHandle, lang: &str) -> tauri::Result<()> 
 
 /// Build the tray icon (left-click toggles the main window).
 pub fn build(app: &tauri::App) -> tauri::Result<()> {
+    // On Linux, Tauri's GTK tray backend (libappindicator) never reports
+    // clicks: the desktop opens the menu instead, so left-clicking the icon
+    // cannot toggle the widget. Prefer our own StatusNotifierItem, which does
+    // receive `Activate` (left click) and exposes the same menu.
+    #[cfg(target_os = "linux")]
+    if crate::linux_tray::build(app) {
+        position_main_window(app.handle());
+        return Ok(());
+    }
+
+    build_gtk_tray(app)?;
+
+    // Set the menu in the configured language.
+    let lang = app.state::<AppState>().cfg().language.clone();
+    apply_tray_menu(app.handle(), &lang)?;
+
+    // Dock the main window near the taskbar right away on startup.
+    position_main_window(app.handle());
+
+    Ok(())
+}
+
+/// Tauri's cross-platform tray icon (appindicator on Linux, where click events
+/// are unavailable; used as a fallback when no SNI host is reachable).
+fn build_gtk_tray(app: &tauri::App) -> tauri::Result<()> {
     tauri::tray::TrayIconBuilder::with_id("salaat-tray")
         .icon(app.default_window_icon().unwrap().clone())
         .tooltip("Miqati")
@@ -75,14 +106,6 @@ pub fn build(app: &tauri::App) -> tauri::Result<()> {
             _ => {}
         })
         .build(app)?;
-
-    // Set the menu in the configured language.
-    let lang = app.state::<AppState>().cfg.lock().unwrap().language.clone();
-    apply_tray_menu(app.handle(), &lang)?;
-
-    // Dock the main window near the taskbar right away on startup.
-    position_main_window(app.handle());
-
     Ok(())
 }
 
@@ -90,13 +113,13 @@ pub fn build(app: &tauri::App) -> tauri::Result<()> {
 /// shown. The frontend plays the fade and calls [`hide_window`] once it has
 /// finished; a generation counter invalidates stale hide fallbacks, so a fast
 /// tray double-click can never hide a freshly re-shown widget.
-fn toggle_main(app: &AppHandle) {
+pub(crate) fn toggle_main(app: &AppHandle) {
     let Some(window) = app.get_webview_window(MAIN_WINDOW) else {
         return;
     };
 
     let state = app.state::<AppState>();
-    let mut gen = state.hide_gen.lock().unwrap();
+    let mut gen = state.hide_generation();
     *gen += 1;
     let my_gen = *gen;
     drop(gen);
@@ -108,7 +131,7 @@ fn toggle_main(app: &AppHandle) {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(400));
             let state = app.state::<AppState>();
-            if *state.hide_gen.lock().unwrap() == my_gen {
+            if *state.hide_generation() == my_gen {
                 if let Some(w) = app.get_webview_window(MAIN_WINDOW) {
                     let _ = w.hide();
                 }
@@ -120,7 +143,7 @@ fn toggle_main(app: &AppHandle) {
         // With always-on-top off the widget is a normal (HUD) window: raise it
         // above other windows on show so the tray always brings it back in
         // front, otherwise it would stay behind and seem "lost".
-        if !app.state::<AppState>().cfg.lock().unwrap().always_on_top {
+        if !app.state::<AppState>().cfg().always_on_top {
             #[cfg(target_os = "windows")]
             crate::win32::bring_to_front(&window);
         }
@@ -133,19 +156,19 @@ fn toggle_main(app: &AppHandle) {
 /// clear of both the screen edge and the taskbar, and make sure it is
 /// actually visible. Re-docking a still-hidden window silently "did nothing"
 /// from the user's point of view, which is why this always shows it too.
-fn reset_position(app: &AppHandle) {
+pub(crate) fn reset_position(app: &AppHandle) {
     let Some(window) = app.get_webview_window(MAIN_WINDOW) else {
         return;
     };
     {
         let state = app.state::<AppState>();
-        let mut cfg = state.cfg.lock().unwrap();
+        let mut cfg = state.cfg();
         cfg.window_position = None;
         let _ = config::save(&cfg);
     }
     position_bottom_left_clear(&window);
     let _ = window.show();
-    if !app.state::<AppState>().cfg.lock().unwrap().always_on_top {
+    if !app.state::<AppState>().cfg().always_on_top {
         #[cfg(target_os = "windows")]
         crate::win32::bring_to_front(&window);
     }
@@ -164,7 +187,7 @@ pub fn position_main_window(app: &AppHandle) {
     // BOTTOM-RIGHT corner (logical px), so we anchor the widget to it: top-left
     // = corner - current window size. It stays put whether compact or expanded
     // (it grows up & left from the corner), and never drifts when re-shown.
-    let cfg = app.state::<crate::AppState>().cfg.lock().unwrap().clone();
+    let cfg = app.state::<crate::AppState>().cfg().clone();
     if let Some(config::WindowPosition { x, y }) = cfg.window_position {
         let scale = window.scale_factor().unwrap_or(1.0);
         let size = window.outer_size().unwrap_or_default();
@@ -187,13 +210,16 @@ pub fn position_main_window(app: &AppHandle) {
 /// old bug beyond 100 % scaling).
 fn position_bottom_right(window: &tauri::WebviewWindow) {
     if let Some(monitor) = window.current_monitor().ok().flatten() {
-        let size = monitor.size();
+        let area = monitor.work_area();
         let win = window.outer_size().unwrap_or_default();
-        let inset = 12.0f64;
+        let inset = 12;
 
-        let x = (size.width as f64) - (win.width as f64) - inset;
-        let y = (size.height as f64) - (win.height as f64) - inset;
-        let _ = window.set_position(PhysicalPosition::new(x.max(0.0) as i32, y.max(0.0) as i32));
+        let x = (area.size.width as i32 - win.width as i32 - inset).max(0);
+        let y = (area.size.height as i32 - win.height as i32 - inset).max(0);
+        let _ = window.set_position(PhysicalPosition::new(
+            area.position.x + x,
+            area.position.y + y,
+        ));
     }
 }
 
@@ -255,6 +281,9 @@ pub fn update_tray(app: tauri::AppHandle, tooltip: String) -> Result<(), String>
 
 /// Update the tray icon and tooltip.
 pub fn update_tooltip(app: &AppHandle, text: &str) {
+    #[cfg(target_os = "linux")]
+    crate::linux_tray::set_tooltip(text);
+
     if let Some(tray) = app.tray_by_id("salaat-tray") {
         let _ = tray.set_tooltip(Some(text));
     }

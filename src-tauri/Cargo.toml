@@ -32,6 +32,12 @@ salaat-core = { path = "../crates/salaat-core" }
 dirs = "5"
 tauri-plugin-notification = "2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+# Native StatusNotifierItem tray: Tauri's appindicator backend cannot deliver
+# click events on Linux, so it cannot toggle the widget from the icon.
+ksni = { version = "0.3", features = ["blocking"] }
+
 [target.'cfg(windows)'.dependencies]
 # Win32 integration (no-focus HUD, real taskbar position, fullscreen auto-hide).
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
