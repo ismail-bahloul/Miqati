@@ -506,7 +506,9 @@ async function detectLocation() {
     autoSave();
   } catch (err) {
     if (request === locationRequest && !$("offline-mode").checked) {
-      showError(LANG[currentLang].positionError + (err.message || String(err)));
+      // The backend now returns a complete, localized sentence; keep the old
+      // prefix only when it is missing (unexpected IPC failure).
+      showError(err?.message || String(err || "") || LANG[currentLang].positionError);
     }
   } finally {
     locating = false;

@@ -22,13 +22,16 @@ about you. Two requests can leave your machine, and both are disabled by
 **Offline mode** in the settings, after which the application makes no network
 request at all:
 
-- **Optional city lookup.** It queries [`ip-api.com`](https://ip-api.com) to
-  turn your IP address into a city, coordinates, timezone and country, so that
-  the app can guess your location on first run. As with any web request, this
-  shares your **IP address** (and nothing else) with that third party, whose own
-  privacy policy applies. Note that the free `ip-api.com` endpoint is served
-  over **plain HTTP**, so this lookup is not encrypted in transit. The request
-  is skipped entirely once a location is set.
+- **Optional location lookup.** On first run, and when you press the magnifier
+  in the settings, it asks a geolocation service to turn your IP address into a
+  city, coordinates, timezone and country, so the app can guess your location.
+  The lookup goes over **HTTPS**. Three services are tried in order —
+  [`api.ip.sb`](https://ip.sb/api/), [`ipwho.is`](https://ipwho.is/) and
+  [`ipinfo.io`](https://ipinfo.io/) — so an outage or a rate limit does not
+  break first-run setup. In each case only your **IP address** is sent, to
+  whichever service answers first, and that service's own privacy policy
+  applies. Once a location is set the lookup is not repeated automatically,
+  and no request is made at all in Offline mode.
 - **Update check.** Once per launch, the app asks GitHub's public releases API
   (`api.github.com`) whether a newer version has been published. It only *reads*
   public release information — no data about you is sent. This happens over

@@ -25,9 +25,9 @@ chrono-tz = "0.10"
 # Gives the machine's own IANA zone, so we can defer to the OS clock (whose DST
 # rules the OS keeps current) instead of chrono-tz's frozen tzdata snapshot.
 iana-time-zone = "0.1"
-# Plain-HTTP geolocation (ip-api.com). No TLS feature: keeps the dependency
-# light and avoids native/rustls toolchain issues on Windows GNU.
-ureq = { version = "2", default-features = false }
+# HTTPS geolocation. `tls` pulls rustls + the webpki root bundle, so the build
+# needs no OpenSSL/native TLS and stays self-contained on Windows.
+ureq = { version = "2", default-features = false, features = ["tls"] }
 salaat-core = { path = "../crates/salaat-core" }
 dirs = "5"
 tauri-plugin-notification = "2"

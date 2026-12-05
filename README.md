@@ -72,10 +72,11 @@ Times are computed locally, and nothing about you is sent anywhere. Two requests
 your machine, and **Offline mode** turns both off, after which the app makes no network
 request at all:
 
-- the optional city detection, which asks `ip-api.com` for a city matching your IP address;
+- the optional city detection, which sends your IP address over HTTPS to one of three
+  geolocation services to find a matching city;
 - an update check, which only reads public release information from GitHub.
 
-[PRIVACY.md](PRIVACY.md) has the details, including which of the two is encrypted.
+[PRIVACY.md](PRIVACY.md) has the details.
 
 ## Something not working?
 
