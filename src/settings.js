@@ -5,6 +5,7 @@ import { checkForUpdate } from "./update.js";
 
 const { invoke } = window.__TAURI__.core;
 const { getCurrentWindow } = window.__TAURI__.window;
+const { listen } = window.__TAURI__.event;
 
 const $ = (id) => document.getElementById(id);
 
@@ -178,12 +179,7 @@ function applyLang(lang) {
 
 function fill(cfg) {
   applyLang(cfg.language || "fr");
-  $("city").value = cfg.city || "";
-  if (cfg.coordinates) {
-    $("lat").value = cfg.coordinates.lat;
-    $("lon").value = cfg.coordinates.lon;
-  }
-  $("method").value = String(cfg.method);
+  fillLocation(cfg);
   $("school").value = String(cfg.school);
   $("high-lat").value = String(cfg.high_lat_rule);
   $("language").value = cfg.language || "fr";
@@ -196,21 +192,25 @@ function fill(cfg) {
   syncNotifyState();
   $("offline-mode").checked = !!cfg.offline_mode;
   syncOfflineState();
-  setTimezoneValue(cfg.timezone);
   updateStatus();
 }
 
-function collect() {
+function fillLocation(cfg) {
+  $("city").value = cfg.city || "";
+  $("lat").value = cfg.coordinates?.lat ?? "";
+  $("lon").value = cfg.coordinates?.lon ?? "";
+  $("method").value = String(cfg.method);
+  setTimezoneValue(cfg.timezone);
+}
+
+function collect(coordinates) {
   return {
     method: Number($("method").value),
     school: Number($("school").value),
     high_lat_rule: Number($("high-lat").value),
     language: $("language").value,
     hour12: $("hour12").value === "true",
-    coordinates: {
-      lat: Number($("lat").value),
-      lon: Number($("lon").value),
-    },
+    coordinates,
     city: $("city").value.trim(),
     autostart: $("autostart").checked,
     start_hidden: $("start-hidden").checked,
@@ -244,9 +244,14 @@ function autoSave() {
   saveTimer = setTimeout(async () => {
     const latV = $("lat").value.trim();
     const lonV = $("lon").value.trim();
-    if (latV === "" || lonV === "" || !Number.isFinite(Number(latV)) || !Number.isFinite(Number(lonV))) return;
+    if ((latV === "") !== (lonV === "")) return; // a coordinate pair is incomplete
+    const lat = Number(latV);
+    const lon = Number(lonV);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+    const coordinates = latV === "" ? null : { lat, lon };
     try {
-      await invoke("set_config", { cfg: collect() });
+      await invoke("set_config", { cfg: collect(coordinates) });
+      $("error").classList.add("hidden");
       showSaved();
     } catch (err) {
       showError(String(err));
@@ -285,10 +290,14 @@ $("notify-mode").addEventListener("change", () => {
 
 // In offline mode the location button cannot work (the backend refuses the
 // request), so disable it and explain why on hover.
+let locating = false;
+// New selections and manual edits supersede any outstanding location lookup.
+let locationRequest = 0;
+
 function syncOfflineState() {
   const offline = $("offline-mode").checked;
   const btn = $("locate");
-  btn.disabled = offline;
+  btn.disabled = offline || locating;
   btn.title = offline ? LANG[currentLang].offlineLocate : LANG[currentLang].locate;
 }
 $("offline-mode").addEventListener("change", () => {
@@ -363,14 +372,18 @@ function setActiveOption(i) {
 // Apply a picked city: label, coordinates, timezone, and the country's method
 // (the same rule the IP geolocation applies).
 async function applyCity(city) {
+  const request = ++locationRequest;
+  closeCityList();
+  let method;
+  try {
+    method = await invoke("method_for_country", { cc: city.cc });
+  } catch {}
+  if (request !== locationRequest) return;
   $("city").value = city.name;
   $("lat").value = city.lat;
   $("lon").value = city.lon;
   setTimezoneValue(city.tz);
-  closeCityList();
-  try {
-    $("method").value = String(await invoke("method_for_country", { cc: city.cc }));
-  } catch {}
+  if (method != null) $("method").value = String(method);
   autoSave();
 }
 
@@ -478,24 +491,29 @@ async function loadVersion() {
 }
 
 async function detectLocation() {
-  const btn = $("locate");
-  btn.disabled = true;
+  const request = ++locationRequest;
+  locating = true;
+  syncOfflineState();
   try {
     const loc = await invoke("detect_location");
-    $("city").value = loc.city;
-    $("lat").value = loc.lat;
-    $("lon").value = loc.lon;
-    // Auto-select the country's official method (Maroc → Maroc, etc.).
-    $("method").value = String(loc.method);
-    setTimezoneValue(loc.timezone);
+    if (request !== locationRequest || $("offline-mode").checked) return;
+    fillLocation({ ...loc, coordinates: { lat: loc.lat, lon: loc.lon } });
+    closeCityList();
     autoSave();
   } catch (err) {
-    showError(LANG[currentLang].positionError + (err.message || ""));
+    if (request === locationRequest && !$("offline-mode").checked) {
+      showError(LANG[currentLang].positionError + (err.message || String(err)));
+    }
   } finally {
-    btn.disabled = false;
+    locating = false;
+    syncOfflineState();
   }
 }
 $("locate").addEventListener("click", detectLocation);
+
+for (const id of ["city", "lat", "lon", "method", "timezone"]) {
+  $(id).addEventListener("input", () => { locationRequest++; });
+}
 
 document.querySelector("#settings-form").addEventListener("change", autoSave);
 $("lat").addEventListener("input", autoSave);
@@ -504,6 +522,12 @@ document.querySelector("#settings-form").addEventListener("submit", (e) => e.pre
 
 initCityPicker();
 loadCities();
+
+listen("location-auto-configured", ({ payload }) => {
+  if ($("lat").value !== "" || $("lon").value !== "") return;
+  fillLocation(payload);
+  updateStatus();
+}).catch(() => {});
 
 invoke("get_config")
   .then(fill)

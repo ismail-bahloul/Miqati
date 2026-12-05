@@ -119,36 +119,58 @@ pub fn make_no_activate(window: &tauri::WebviewWindow) {
 /// above normal windows, so any overlap would be drawn over the widget and the
 /// covered part would look "cut off".
 pub fn position_near_taskbar(window: &tauri::WebviewWindow) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
     use windows_sys::Win32::UI::Shell::{ABE_LEFT, ABE_RIGHT, ABE_TOP};
 
     let Some((edge, [left, top, right, bottom])) = taskbar_rect() else {
         return false;
     };
     let win = window.outer_size().unwrap_or_default();
-    let w = win.width as f64;
-    let h = win.height as f64;
-    let inset = 8.0f64;
+    let w = win.width as i32;
+    let h = win.height as i32;
+    let inset = 8;
 
     // Anchor against the bar's INNER edge (the side facing the workspace) so the
     // widget sits fully off the bar. On the usual bottom bar that is the bar's
     // top (`top`), not its bottom.
     let (x, y) = match edge {
         // Bar on top: the inner edge is its bottom.
-        ABE_TOP => (right as f64 - w, bottom as f64 + inset),
+        ABE_TOP => (right - w, bottom + inset),
         // Bar on the left: inner edge is its right.
-        ABE_LEFT => (right as f64 + inset, bottom as f64 - h),
+        ABE_LEFT => (right + inset, bottom - h),
         // Bar on the right: inner edge is its left.
-        ABE_RIGHT => (left as f64 - w - inset, bottom as f64 - h),
+        ABE_RIGHT => (left - w - inset, bottom - h),
         // ABE_BOTTOM (and anything unknown): inner edge is the bar's top.
-        _ => (right as f64 - w, top as f64 - h - inset),
+        _ => (right - w, top - h - inset),
     };
 
-    // Clamp inside the monitor so a docked widget can never go off-screen.
-    let _ = window.set_position(tauri::PhysicalPosition::new(
-        x.max(0.0) as i32,
-        y.max(0.0) as i32,
-    ));
-    true
+    // Use the taskbar's monitor, whose desktop coordinates may be negative.
+    let bar = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let mut monitor: MONITORINFO = unsafe { core::mem::zeroed() };
+    monitor.cbSize = core::mem::size_of::<MONITORINFO>() as u32;
+    let found = unsafe {
+        let handle = MonitorFromRect(&bar, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(handle, &mut monitor) != 0
+    };
+    let (x, y) = if found {
+        let rect = monitor.rcMonitor;
+        (
+            x.clamp(rect.left, (rect.right - w).max(rect.left)),
+            y.clamp(rect.top, (rect.bottom - h).max(rect.top)),
+        )
+    } else {
+        (x, y)
+    };
+    window
+        .set_position(tauri::PhysicalPosition::new(x, y))
+        .is_ok()
 }
 
 /// Single background watcher for the widget window. It does two jobs on one
