@@ -5,9 +5,10 @@ Dev principal sur Linux ; le build Windows se fait sur la partition partagée D:
 
 ## État actuel
 
-- Fenêtre compacte **240×48** (largeur unique compact/détail, chiffres 13 px), transparente, sans bordure, toujours au premier plan, `skipTaskbar` : affiche la prochaine prière + compte à rebours (tick 1 s).
-- Clic sur le widget → vue détaillée (5 prières + date hégirienne + boutons Réglages/Fermer) ; **drag** du widget → déplacement libre, position mémorisée.
-- Tray : icône + tooltip « Asr dans 01:23:45 » (mis à jour quand la minute change), clic gauche affiche/masque, menu contextuel localisé (fr/en/ar) : Afficher/Masquer, Docker à la barre, Quitter.
+- Fenêtre compacte **240×60** (largeur unique compact/détail, chiffres 13 px), transparente, sans bordure, toujours au premier plan, `skipTaskbar` : affiche la prochaine prière + compte à rebours (tick 1 s).
+- Clic sur le widget → vue détaillée (5 prières + date hégirienne + boutons Réglages/Réduire) ; **drag** du widget → déplacement libre, position mémorisée.
+- Tray : icône + tooltip « Asr dans 01:23:45 » (mis à jour quand la minute change), clic gauche affiche/masque, menu contextuel localisé (fr/en/ar) : Afficher/Masquer, Réinitialiser la position, Quitter. Sous Linux, l'icône est un **StatusNotifierItem** (ksni) : libappindicator ne transmet aucun clic.
+- **Linux** : le widget se positionne via X11/XWayland (`GDK_BACKEND=x11` forcé si Wayland + `DISPLAY`), la WebViewGTK est autorisée à descendre sous 200 px, et la position/ancrage fonctionne comme sous Windows.
 - **Notifications système** (plugin Tauri) : rappel **avant** la prière (délai réglable 5–30 min) et **à l'heure** de la prière ; scheduler Rust (`notifier.rs`) qui fonctionne même widget masqué, gère le réveil après veille, le changement de ville et l'anti-doublon (Shuruq exclu).
 - Calcul 100 % local dans `crates/salaat-core` (méthodes AlAdhan, hégire).
 - **Ajustement de la date hégirienne** : présent dans la config/le backend, **retiré de l'interface** (trop opaque pour l'utilisateur).
@@ -460,3 +461,40 @@ elle **téléportait** le widget dès qu'on le posait sur la barre.
   `src-tauri/Cargo.toml`, `src-tauri/src/lib.rs`, `index.html`, `styles.css`,
   `main.js`, `main.test.mjs`, `settings.{html,js,css}`, `PRIVACY.md`, `README.md`,
   `.github/workflows/ci.yml`.
+
+## Session 05/12/2026 — Linux : ancrage, XWayland, tray SNI
+
+- **Bug « le widget remonte au lieu de redescendre »** : ce n'était pas le calcul
+  d'ancrage mais une **course entre deux redimensionnements**. Le compositeur
+  applique `setSize`/`setPosition` en asynchrone ; un repli déclenché juste après
+  une ouverture lisait la position du mode détaillé avec l'ancienne hauteur
+  compacte, et calculait un bord bas ~250 px trop haut. Reproduit (~1 échec sur 80
+  doubles-clics) puis corrigé : les resizes passent par une **file sérialisée**, et
+  le coin bas-droit est **mémorisé** après la première mesure au lieu d'être relu
+  à chaque étape. Le repère est invalidé sur drag, re-dock tray et réaffichage.
+- **Vue détaillée à hauteur intrinsèque** : plus de `DETAIL_HEIGHT` fixe ; on mesure
+  le panneau (`getBoundingClientRect`) et on redimensionne en conséquence. L'avis de
+  mise à jour et le footer n'écrasent plus les boutons.
+- **En-tête détail** : ville et date hégirienne sur deux lignes alignées à gauche
+  (elles se partageaient la largeur, ce qui tronquait « Nogent-sur-Oise » en
+  « Nogent-su… »). `title` sur la ville pour les noms extrêmes.
+- **Linux / Wayland** : GTK ne positionne pas une toplevel sous Wayland, or tout
+  l'ancrage repose sur `set_position`. `run()` force `GDK_BACKEND=x11` quand une
+  session Wayland et `DISPLAY` coexistent (la variable reste prioritaire si
+  l'utilisateur la définit). `linux.rs` lève aussi le minimum WebKitGTK de 200 px.
+- **Tray Linux** : libappindicator (backend Tauri) ne transmet **jamais** les clics ;
+  KDE ouvre le menu à la place. Remplacé par une implémentation SNI native
+  (`linux_tray.rs`, crate `ksni`) : `Activate` = clic gauche → afficher/masquer,
+  menu D-Bus équivalent, tooltip mis à jour. Repli sur le tray Tauri si aucun hôte
+  SNI n'est joignable.
+- **Robustesse** : validation/sanitisation de la config au chargement (méthode,
+  école, langue, coordonnées, offsets, délai de rappel), écriture atomique
+  (`config.json.tmp` + `rename`), `AppState` tolérant aux mutex empoisonnés,
+  `detect_location` en `#[tauri::command(async)]` (jusqu'à 8 s sans figer l'UI),
+  messages d'erreur localisés fr/en/ar, CSP explicite dans `tauri.conf.json`.
+- **Réglages** : fenêtre auto-dimensionnée à son contenu (clamp à la zone de
+  travail du moniteur), en-tête visuel remplacé par un titre `.sr-only`, blocs
+  « Application » / footer séparés par des filets, RTL corrigé.
+- **Tests** : 54 Rust + 23 JS, `cargo fmt --check` et `clippy -D warnings` verts.
+  Test de non-régression du resize dans `src/main.test.mjs` (géométrie incohérente
+  simulée), et stress test 100/100 doubles-clics sur l'app réelle.

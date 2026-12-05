@@ -107,13 +107,33 @@ free to open-source projects, is planned.
 
 ## Building from source
 
-You need [Rust](https://rustup.rs), a Windows toolchain and the
-[WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+You need [Rust](https://rustup.rs) and the
+[Tauri CLI](https://v2.tauri.app/start/prerequisites/).
+
+### Windows
+
+You also need a Windows toolchain and the
+[WebView2 runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
 
 ```bash
 cargo tauri dev     # run it
 cargo tauri build   # build the installer, under target/release/bundle/nsis/
 ```
+
+### Linux (development build)
+
+Linux is the development platform, but no Linux installer is published yet. Install
+the WebKitGTK/AppIndicator packages, then run the same commands:
+
+```bash
+sudo apt install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libxdo-dev
+cargo tauri dev
+```
+
+Docking against the taskbar and the "grow upward" animation rely on X11. In a
+Wayland session the app switches to XWayland automatically; forcing
+`GDK_BACKEND=wayland` disables window positioning. The tray icon uses
+StatusNotifierItem, which Plasma and most panels support.
 
 ## License
 
