@@ -461,7 +461,7 @@ fn validate_config(cfg: &config::PrayerConfig) -> Result<(), String> {
 }
 
 /// Result of IP-based geolocation.
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 pub struct DetectedLocation {
     pub city: String,
     pub lat: f64,
@@ -508,21 +508,147 @@ pub fn method_for_country(cc: String) -> u8 {
     country_method(&cc)
 }
 
-/// Language to ask ip-api for city names in.
-///
-/// It only speaks `en, de, es, pt-BR, fr, ja, zh-CN, ru` — Arabic is not among
-/// them. Anything we cannot ask for falls back to English, which at least
-/// matches the script the rest of a non-French install is in (the URL used to
-/// hardcode `fr`, so an English user in Cairo was shown "Le Caire").
-fn ip_api_lang(language: &str) -> &'static str {
-    match language {
-        "fr" => "fr",
-        _ => "en",
-    }
+/// Per-request timeout. Providers answer in well under a second; a hanging
+/// one should fail over quickly rather than keep the settings spinner up.
+const GEO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// An HTTPS geolocation endpoint and the parser for its JSON body.
+struct GeoProvider {
+    url: &'static str,
+    parse: fn(&serde_json::Value) -> Result<DetectedLocation, String>,
 }
 
-/// Detect the user's approximate location by IP (ip-api.com). Done in Rust so
-/// it is not subject to the webview's "mixed content" restrictions and works
+/// Free, key-less providers, tried in order.
+///
+/// `ip-api.com` (the previous provider) only serves **plain HTTP** on its free
+/// tier, so the user's IP address was sent unencrypted. All of these speak
+/// TLS. `api.ip.sb` comes first because its city database was the most
+/// accurate in practice; the other two are fallbacks for when it is down or
+/// rate-limits us. A provider that answers but returns unusable coordinates is
+/// skipped as well.
+const GEO_PROVIDERS: &[GeoProvider] = &[
+    GeoProvider {
+        url: "https://api.ip.sb/geoip",
+        parse: parse_ip_sb,
+    },
+    GeoProvider {
+        url: "https://ipwho.is/",
+        parse: parse_ipwhois,
+    },
+    GeoProvider {
+        url: "https://ipinfo.io/json",
+        parse: parse_ipinfo,
+    },
+];
+
+/// Validate a provider payload. Coordinates must be real numbers in range and
+/// the country code must be present (a lookup without one is a failure page,
+/// not a location — and would otherwise yield Null Island); a missing city is
+/// tolerated (rural IP ranges), and an unknown country falls back to the
+/// Muslim World League method.
+fn build_location(
+    city: Option<&str>,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    country_code: &str,
+    timezone: Option<&str>,
+) -> Result<DetectedLocation, String> {
+    let country_code = country_code.trim();
+    if country_code.is_empty() {
+        return Err("missing country".into());
+    }
+    let (lat, lon) = match (lat, lon) {
+        (Some(lat), Some(lon))
+            if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) =>
+        {
+            (lat, lon)
+        }
+        _ => return Err("missing or invalid coordinates".into()),
+    };
+    Ok(DetectedLocation {
+        city: city.unwrap_or("").trim().to_string(),
+        lat,
+        lon,
+        timezone: timezone
+            .map(str::trim)
+            .filter(|tz| !tz.is_empty())
+            .map(str::to_string),
+        method: country_method(country_code),
+    })
+}
+
+/// `api.ip.sb`: flat JSON, `timezone` is an IANA name.
+fn parse_ip_sb(v: &serde_json::Value) -> Result<DetectedLocation, String> {
+    build_location(
+        v["city"].as_str(),
+        v["latitude"].as_f64(),
+        v["longitude"].as_f64(),
+        v["country_code"].as_str().unwrap_or(""),
+        v["timezone"].as_str(),
+    )
+}
+
+/// `ipwho.is`: nested `timezone.id`, `success: false` carries a `message`.
+fn parse_ipwhois(v: &serde_json::Value) -> Result<DetectedLocation, String> {
+    if v["success"].as_bool() != Some(true) {
+        return Err(v["message"].as_str().unwrap_or("lookup failed").to_string());
+    }
+    build_location(
+        v["city"].as_str(),
+        v["latitude"].as_f64(),
+        v["longitude"].as_f64(),
+        v["country_code"].as_str().unwrap_or(""),
+        v["timezone"]["id"].as_str(),
+    )
+}
+
+/// `ipinfo.io`: coordinates are packed into `loc` as "lat,lon", and the
+/// country code lives in `country`. Without a token it is rate-limited
+/// (1000/day per IP), hence its last position.
+fn parse_ipinfo(v: &serde_json::Value) -> Result<DetectedLocation, String> {
+    let (lat, lon) = v["loc"]
+        .as_str()
+        .and_then(|loc| loc.split_once(','))
+        .and_then(|(lat, lon)| Some((lat.trim().parse().ok()?, lon.trim().parse().ok()?)))
+        .ok_or_else(|| "missing coordinates".to_string())?;
+    build_location(
+        v["city"].as_str(),
+        Some(lat),
+        Some(lon),
+        v["country"].as_str().unwrap_or(""),
+        v["timezone"].as_str(),
+    )
+}
+
+fn fetch_json(url: &str) -> Result<serde_json::Value, String> {
+    let body = ureq::get(url)
+        .set("User-Agent", concat!("Miqati/", env!("CARGO_PKG_VERSION")))
+        .timeout(GEO_TIMEOUT)
+        .call()
+        .map_err(|e| e.to_string())?
+        .into_string()
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(&body).map_err(|e| e.to_string())
+}
+
+/// Try each provider until one returns a usable location. Split from the
+/// network call so the fallback logic is testable without HTTP.
+fn detect_from<F>(providers: &[GeoProvider], mut fetch: F) -> Result<DetectedLocation, String>
+where
+    F: FnMut(&str) -> Result<serde_json::Value, String>,
+{
+    let mut last_error = String::from("no geolocation provider");
+    for provider in providers {
+        match fetch(provider.url).and_then(|body| (provider.parse)(&body)) {
+            Ok(location) => return Ok(location),
+            Err(e) => last_error = format!("{}: {e}", provider.url),
+        }
+    }
+    Err(last_error)
+}
+
+/// Detect the user's approximate location by IP over HTTPS. Done in Rust so it
+/// is not subject to the webview's "mixed content" restrictions and works
 /// reliably on first launch. Returns city/coordinates/timezone + recommended
 /// method.
 ///
@@ -531,7 +657,8 @@ fn ip_api_lang(language: &str) -> &'static str {
 /// an explicit promise, so it wins.
 ///
 /// `async` on a synchronous body runs it on Tauri's blocking threadpool: the
-/// lookup can wait up to 8 s, and a plain command would freeze the UI meanwhile.
+/// fallback chain can take a few seconds, and a plain command would freeze the
+/// UI meanwhile. Each provider is capped at `GEO_TIMEOUT`.
 #[tauri::command(async)]
 pub fn detect_location(state: tauri::State<AppState>) -> Result<DetectedLocation, String> {
     let language = {
@@ -547,27 +674,16 @@ pub fn detect_location(state: tauri::State<AppState>) -> Result<DetectedLocation
         }
         cfg.language.clone()
     };
-    let url = format!(
-        "http://ip-api.com/json/?fields=status,city,lat,lon,countryCode,timezone&lang={}",
-        ip_api_lang(&language)
-    );
-    let text = ureq::get(&url)
-        .timeout(std::time::Duration::from_secs(8))
-        .call()
-        .map_err(|e| e.to_string())?
-        .into_string()
-        .map_err(|e| e.to_string())?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    if v["status"].as_str() != Some("success") {
-        let msg = v["message"].as_str().unwrap_or("geolocation failed");
-        return Err(msg.to_string());
-    }
-    Ok(DetectedLocation {
-        city: v["city"].as_str().unwrap_or("").to_string(),
-        lat: v["lat"].as_f64().unwrap_or(0.0),
-        lon: v["lon"].as_f64().unwrap_or(0.0),
-        timezone: v["timezone"].as_str().map(|s| s.to_string()),
-        method: country_method(v["countryCode"].as_str().unwrap_or("")),
+    detect_from(GEO_PROVIDERS, fetch_json).map_err(|e| {
+        // Keep the technical cause for bug reports, show a usable message.
+        eprintln!("geolocation failed: {e}");
+        tr(
+            &language,
+            "Impossible de détecter la position. Vérifiez votre connexion, ou choisissez une ville manuellement.",
+            "Could not detect your location. Check your connection, or pick a city manually.",
+            "تعذّر تحديد الموقع. تحقّق من اتصالك، أو اختر مدينة يدويًا.",
+        )
+        .to_string()
     })
 }
 
@@ -797,13 +913,158 @@ mod tests {
     }
 
     #[test]
-    fn ip_api_language_falls_back_to_english() {
-        assert_eq!(ip_api_lang("fr"), "fr");
-        assert_eq!(ip_api_lang("en"), "en");
-        // ip-api has no Arabic: asking for it would silently return English
-        // anyway, but hardcoding `fr` used to return French city names.
-        assert_eq!(ip_api_lang("ar"), "en");
-        assert_eq!(ip_api_lang(""), "en");
+    fn geolocation_providers_all_use_https() {
+        // The whole point of this change: no provider may fall back to plain
+        // HTTP, which would send the user's IP address in the clear.
+        for provider in GEO_PROVIDERS {
+            assert!(
+                provider.url.starts_with("https://"),
+                "{} is not HTTPS",
+                provider.url
+            );
+        }
+    }
+
+    fn json(text: &str) -> serde_json::Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn parses_api_ip_sb_payload() {
+        let v = json(
+            r#"{"region":"Rabat-Sale-Kenitra","city":"Rabat","latitude":34.0133,
+                "longitude":-6.8326,"country":"Morocco","country_code":"MA",
+                "timezone":"Africa/Casablanca"}"#,
+        );
+        assert_eq!(
+            parse_ip_sb(&v).unwrap(),
+            DetectedLocation {
+                city: "Rabat".into(),
+                lat: 34.0133,
+                lon: -6.8326,
+                timezone: Some("Africa/Casablanca".into()),
+                method: 21,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_ipwhois_payload() {
+        let v = json(
+            r#"{"success":true,"city":"Creil","latitude":49.2567222,
+                "longitude":2.4847682,"country_code":"FR",
+                "timezone":{"id":"Europe/Paris","abbr":"CET","is_dst":false}}"#,
+        );
+        assert_eq!(
+            parse_ipwhois(&v).unwrap(),
+            DetectedLocation {
+                city: "Creil".into(),
+                lat: 49.2567222,
+                lon: 2.4847682,
+                timezone: Some("Europe/Paris".into()),
+                method: 12,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_ipinfo_packed_coordinates() {
+        let v = json(
+            r#"{"ip":"90.24.58.218","city":"Senlis","region":"Hauts-de-France",
+                "country":"FR","loc":"49.2072,2.5866","timezone":"Europe/Paris"}"#,
+        );
+        assert_eq!(
+            parse_ipinfo(&v).unwrap(),
+            DetectedLocation {
+                city: "Senlis".into(),
+                lat: 49.2072,
+                lon: 2.5866,
+                timezone: Some("Europe/Paris".into()),
+                method: 12,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_unusable_provider_payloads() {
+        // Provider-level failure message (rate limit, reserved range…).
+        let failed = json(r#"{"success":false,"message":"reserved range"}"#);
+        assert_eq!(parse_ipwhois(&failed).unwrap_err(), "reserved range");
+
+        // Coordinates out of range must not produce a bogus location.
+        let out_of_range =
+            json(r#"{"city":"X","latitude":95.0,"longitude":2.0,"country_code":"FR"}"#);
+        assert!(parse_ip_sb(&out_of_range).is_err());
+
+        // Missing `loc` in ipinfo.io.
+        let no_loc = json(r#"{"city":"X","country":"FR"}"#);
+        assert!(parse_ipinfo(&no_loc).is_err());
+
+        // A failure page with zeroed coordinates and no country must not be
+        // mistaken for Null Island.
+        let null_island = json(r#"{"latitude":0,"longitude":0}"#);
+        assert!(parse_ip_sb(&null_island).is_err());
+
+        // A blank city is tolerated, an empty timezone is dropped.
+        let blank = json(
+            r#"{"city":"  ","latitude":34.0,"longitude":-6.0,
+                "country_code":"MA","timezone":""}"#,
+        );
+        let loc = parse_ip_sb(&blank).unwrap();
+        assert_eq!(loc.city, "");
+        assert_eq!(loc.timezone, None);
+        assert_eq!(loc.method, 21);
+    }
+
+    #[test]
+    fn falls_back_to_the_next_provider() {
+        let providers = &GEO_PROVIDERS[..2];
+        let mut calls: Vec<String> = Vec::new();
+        let loc = detect_from(providers, |url| {
+            calls.push(url.to_string());
+            if url == providers[0].url {
+                Err("timeout".into())
+            } else {
+                Ok(json(
+                    r#"{"success":true,"city":"Creil","latitude":49.25,
+                        "longitude":2.48,"country_code":"FR",
+                        "timezone":{"id":"Europe/Paris"}}"#,
+                ))
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            vec![providers[0].url.to_string(), providers[1].url.to_string()]
+        );
+        assert_eq!(loc.city, "Creil");
+        assert_eq!(loc.method, 12);
+    }
+
+    #[test]
+    fn skips_a_provider_with_unusable_data() {
+        // A 200 response with garbage must not stop the chain.
+        let providers = &GEO_PROVIDERS[..2];
+        let loc = detect_from(providers, |url| {
+            if url == providers[0].url {
+                Ok(json(r#"{"city":"Nowhere"}"#))
+            } else {
+                Ok(json(
+                    r#"{"success":true,"city":"Rabat","latitude":34.0,
+                        "longitude":-6.8,"country_code":"MA",
+                        "timezone":{"id":"Africa/Casablanca"}}"#,
+                ))
+            }
+        })
+        .unwrap();
+        assert_eq!(loc.city, "Rabat");
+        assert_eq!(loc.method, 21);
+    }
+
+    #[test]
+    fn reports_an_error_when_every_provider_fails() {
+        let err = detect_from(GEO_PROVIDERS, |url| Err(format!("down: {url}"))).unwrap_err();
+        assert!(err.contains(GEO_PROVIDERS.last().unwrap().url));
     }
 
     #[test]

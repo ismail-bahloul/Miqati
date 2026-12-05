@@ -13,7 +13,7 @@ Dev principal sur Linux ; le build Windows se fait sur la partition partagée D:
 - Calcul 100 % local dans `crates/salaat-core` (méthodes AlAdhan, hégire).
 - **Ajustement de la date hégirienne** : présent dans la config/le backend, **retiré de l'interface** (trop opaque pour l'utilisateur).
 - **Offsets ±minutes par prière** : présents dans la config et le backend (`PrayerOffsets`), **volontairement absents de l'interface** — le réglage des horaires doit rester simple (loupe → ville → horaires justes).
-- **Mode hors ligne** (défaut : désactivé) : aucune requête réseau automatique ; les horaires restent calculés localement. La détection de ville par IP (`ip-api.com`, HTTP) est le seul usage réseau.
+- **Mode hors ligne** (défaut : désactivé) : aucune requête réseau automatique ; les horaires restent calculés localement. La détection de ville par IP (`api.ip.sb`, `ipwho.is`, `ipinfo.io` — HTTPS) est le seul usage réseau.
 - Config : `%APPDATA%\Miqati\config.json` (Windows) / `~/.config/Miqati/config.json` (Linux) ; **lecture tolérante** (un champ invalide ne fait plus perdre toute la config) + copie `config.bak.json`.
 - **UI de réglages** (fenêtre dédiée, volontairement minimale) : en clair — Ville + loupe de détection, Langue, Format de l'heure, **Rappels** (un seul sélecteur), et 4 cases (démarrage auto, démarrage masqué, toujours au premier plan, mode hors ligne). Sous **« Réglages avancés »** (replié) : latitude/longitude, méthode de calcul, école (Asr), règle hautes latitudes, fuseau horaire.
 - **Windows uniquement** : fenêtre `WS_EX_NOACTIVATE` + `WS_EX_TOOLWINDOW` (jamais de vol de focus, pas d'Alt-Tab), positionnement réel contre la barre des tâches (`SHAppBarMessage`), placement **au-dessus** de la barre (jamais à cheval), auto-masquage quand une app plein écran passe au premier plan (~300 ms).
@@ -87,7 +87,7 @@ Dev principal sur Linux ; le build Windows se fait sur la partition partagée D:
   ville choisie ⇒ on reste dépendant du snapshot chrono-tz (aucune release plus
   récente n'existe).
 - Le `format_clock` ne normalise pas au-delà de 24 h (gère le rollover après minuit) ; les heures sont en minutes depuis minuit local.
-- **Géoloc auto + méthode** : le bouton « loupe » de la fenêtre Réglages détecte la position (ip-api.com) et **auto-sélectionne la méthode du pays** (table `COUNTRY_METHOD` dans `settings.js` ; repli MWL). Ex. utilisateur au Maroc → méthode Maroc automatiquement.
+- **Géoloc auto + méthode** : le bouton « loupe » de la fenêtre Réglages détecte la position (chaîne HTTPS : api.ip.sb → ipwho.is → ipinfo.io) et **auto-sélectionne la méthode du pays** (table `COUNTRY_METHOD` dans `settings.js` ; repli MWL). Ex. utilisateur au Maroc → méthode Maroc automatiquement.
 - **Icône loupe** (SVG vectoriel, `currentColor`, pas d'emoji) remplace le texte « Utiliser ma position ».
 - `appearance: none` sur les `<select>` (WebKitGTK rendait le natif clair) + flèche chevron SVG personnalisée → sombre partout.
 
@@ -154,7 +154,6 @@ Warnings bénins : `.rsrc merge failure` (manifeste MinGW).
 ### Reste (idées)
 - P3 — compte à rebours dans l'icône du tray : redessiner l'icône avec le temps restant (ex. « 135 ») chaque minute via `tray.set_icon()`. Lisibilité limitée (16×16) → décision : on garde le tray tel quel pour l'instant.
 - **Mode « pastille »** (~90 px : icône + `1:23`) pour les petits écrans, évoqué comme alternative au widget large.
-- **Géoloc en HTTPS** : l'offre gratuite d'ip-api.com est HTTP uniquement ; il faudrait un fournisseur payant pour du TLS.
 - Nettoyer le warning `.rsrc merge failure` si possible.
 - **VS Build Tools + toolchain MSVC** : la toolchain `stable-x86_64-pc-windows-msvc` est installée mais **pas** les Build Tools (`cl.exe`/`link.exe` absents) → `cargo test` ne démarre pas sous Windows (`api-ms-win-core-winrt-error-l1-1-0.dll` introuvable, `STATUS_ENTRYPOINT_NOT_FOUND`), à cause du plugin notification. Les tests s'exécutent donc sur **Linux** (46 verts).
 
@@ -498,3 +497,34 @@ elle **téléportait** le widget dès qu'on le posait sur la barre.
 - **Tests** : 54 Rust + 23 JS, `cargo fmt --check` et `clippy -D warnings` verts.
   Test de non-régression du resize dans `src/main.test.mjs` (géométrie incohérente
   simulée), et stress test 100/100 doubles-clics sur l'app réelle.
+## Session 05/12/2026 — géolocalisation en HTTPS
+
+- **ip-api.com abandonné** : son offre gratuite n'existe qu'en **HTTP**, donc
+  l'adresse IP de l'utilisateur partait en clair. Remplacé par trois fournisseurs
+  gratuits, sans clé d'API et **HTTPS**, essayés dans cet ordre :
+  `api.ip.sb` (ville la plus précise en pratique), `ipwho.is`, puis
+  `ipinfo.io` (limité sans jeton). Une panne ou un 429 sur le premier ne casse
+  plus la détection du premier lancement.
+- **`ureq` passe en TLS** (`features = ["tls"]`) : rustls + bundle de racines
+  webpki, aucun OpenSSL ni TLS natif à installer sous Windows.
+- **Contrepartie assumée** : ces services ne localisent pas les noms de ville
+  (ip-api le faisait avec `lang=fr`) : « Le Caire » redevient « Cairo ». La
+  ville reste modifiable via la liste embarquée, et l'IP chiffrée compte plus
+  qu'un nom d'affichage.
+- **Validation des réponses** : coordonnées obligatoires et dans les plages
+  valides, ville vide tolérée, fuseau vide ignoré, pays inconnu → MWL. Une
+  réponse 200 inutilisable passe au fournisseur suivant au lieu de renvoyer un
+  point à (0,0).
+- **Erreur localisée** : l'utilisateur voit une phrase actionnable (vérifier la
+  connexion ou choisir une ville) au lieu d'une erreur `ureq` en anglais ; la
+  cause technique part sur stderr. `settings.js` n'ajoute plus son préfixe
+  « Impossible de déterminer la position » à un message déjà complet.
+- **Docs** : README, PRIVACY et NOTES décrivent les trois services et le fait
+  que seule l'IP est transmise, sur HTTPS.
+- **Tests** : parseurs des trois formats (dont `loc` « lat,lon » d'ipinfo.io),
+  rejet des coordonnées invalides, bascule sur le fournisseur suivant, échec
+  total, et garde-fou vérifiant qu'aucune URL de fournisseur n'est en HTTP.
+  61 Rust + 23 JS.
+- **Vérifié en réel** : la chaîne compilée renvoie bien la ville, les
+  coordonnées et `Europe/Paris` via TLS (~60 ms), et `api.ip.sb` donne la ville
+  exacte là où ip-api se trompait de ~30 km.
