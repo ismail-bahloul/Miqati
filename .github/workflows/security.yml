@@ -1,0 +1,44 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - "**/Cargo.toml"
+      - .github/workflows/security.yml
+  pull_request:
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - "**/Cargo.toml"
+      - .github/workflows/security.yml
+  # New advisories are published against dependencies we already ship: the
+  # weekly run catches those even when nothing changes in the repository.
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Audit dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Prebuilt cargo-audit binary: no multi-minute `cargo install` per run.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      # Fails on vulnerabilities (RUSTSEC advisories with a patched version or
+      # no fix); unmaintained-crate warnings are printed but do not fail, so a
+      # deprecated GTK shim cannot block an unrelated pull request.
+      - name: cargo audit
+        run: cargo audit

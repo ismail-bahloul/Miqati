@@ -528,3 +528,29 @@ elle **téléportait** le widget dès qu'on le posait sur la barre.
 - **Vérifié en réel** : la chaîne compilée renvoie bien la ville, les
   coordonnées et `Europe/Paris` via TLS (~60 ms), et `api.ip.sb` donne la ville
   exacte là où ip-api se trompait de ~30 km.
+
+## Session 05/12/2026 — journal local + audit des dépendances
+
+- **Journal local** (`diag.rs`) : `%LOCALAPPDATA%\Miqati\miqati.log` sous
+  Windows (`~/.local/share/Miqati/miqati.log` sous Linux) reçoit les erreurs
+  techniques — géolocalisation, repli de config, panics — horodatées. Rotation
+  à 256 Ko avec un seul `miqati.log.1`, écritures sérialisées, et toute erreur
+  d'E/S est ignorée : le diagnostic ne doit jamais casser l'app. Auparavant la
+  cause d'un échec partait sur stderr, invisible dans une build Windows GUI.
+  Le fichier reste local ; PRIVACY et README l'indiquent.
+- **Hook de panic** installé au démarrage : un panic dans un thread de fond
+  laisse désormais une trace exploitable.
+- **Config** : si `config.json` est illisible et que la copie de secours est
+  utilisée (ou les défauts), l'événement est journalisé au lieu d'être avalé.
+- **CI sécurité** : `security.yml` lance `cargo audit` quand un manifeste ou
+  `Cargo.lock` change, chaque lundi, et à la demande. Le job échoue sur les
+  vulnérabilités ; les avertissements « unmaintained » de l'écosystème GTK
+  restent informatifs pour ne pas bloquer une PR sans rapport.
+- **Dépendances** : le premier audit a trouvé 3 vulnérabilités, corrigées par
+  des mises à jour ciblées — `cookie` 0.18.3, `url` 2.5.9, `webpki-roots`
+  1.0.12 — plus `rustix` 1.1.6 et `tokio` 1.53.3 (« unsound »), et les versions
+  *yanked* `async-executor` 1.14.1 / `pin-project-lite` 0.2.19. Reste 12
+  avertissements seulement : `chrono`/`chrono-tz` et `zbus`/`zvariant`
+  (unmaintained, via l'écosystème GTK/SNI), `glib` 0.18 (unsound, épinglé par
+  Tauri) et `proc-macro-error` (build). Aucune vulnérabilité.
+- **Tests** : 62 Rust + 23 JS, dont la rotation du journal.

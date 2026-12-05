@@ -15,6 +15,11 @@ reminders, window position) are saved **locally only**, in a plain JSON file:
 A backup copy (`config.bak.json`) is kept next to it. Nothing in this file
 leaves your machine, except as described below.
 
+A small diagnostic log (`%LOCALAPPDATA%\Miqati\miqati.log` on Windows,
+`~/.local/share/Miqati/miqati.log` on Linux; rotated at 256 KB) records
+technical errors such as a failed location lookup or a crash, so a problem can
+be diagnosed from a bug report. It never leaves your machine on its own.
+
 ## Network access
 
 Prayer times are computed locally, and the application never sends any data

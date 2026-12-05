@@ -274,9 +274,19 @@ fn read_config(path: &std::path::Path) -> Option<PrayerConfig> {
 /// Order of preference: the main file, then the backup written by [`save`].
 /// Only when neither is readable do we fall back to the built-in defaults.
 pub fn load() -> PrayerConfig {
-    read_config(&config_file())
-        .or_else(|| read_config(&backup_file()))
-        .unwrap_or_default()
+    if let Some(cfg) = read_config(&config_file()) {
+        return cfg;
+    }
+    if let Some(cfg) = read_config(&backup_file()) {
+        crate::diag::error("config.json missing or unreadable: restored config.bak.json");
+        return cfg;
+    }
+    // A first run has no file at all: only report a file that is there but
+    // unusable (hand-edit gone wrong, truncated disk).
+    if config_file().exists() || backup_file().exists() {
+        crate::diag::error("config.json and config.bak.json unreadable: using defaults");
+    }
+    PrayerConfig::default()
 }
 
 pub fn save(cfg: &PrayerConfig) -> std::io::Result<()> {
