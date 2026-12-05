@@ -4,6 +4,7 @@
 
 mod commands;
 mod config;
+mod diag;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -44,6 +45,10 @@ impl AppState {
 }
 
 pub fn run() {
+    // Record panics and background failures on disk: a Windows GUI build has
+    // no console, so they would otherwise leave no trace to report.
+    diag::install_panic_hook();
+
     // GTK cannot position toplevel windows on Wayland, and this widget's whole
     // behaviour — docking against the taskbar, growing upward from a fixed
     // bottom-right corner, restoring a dragged position — relies on

@@ -676,7 +676,7 @@ pub fn detect_location(state: tauri::State<AppState>) -> Result<DetectedLocation
     };
     detect_from(GEO_PROVIDERS, fetch_json).map_err(|e| {
         // Keep the technical cause for bug reports, show a usable message.
-        eprintln!("geolocation failed: {e}");
+        crate::diag::error(&format!("geolocation: {e}"));
         tr(
             &language,
             "Impossible de détecter la position. Vérifiez votre connexion, ou choisissez une ville manuellement.",
