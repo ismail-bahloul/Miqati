@@ -107,3 +107,16 @@ test("settings save without a city and ignore outdated location selections", asy
   assert.equal(saved.at(-1).timezone, "Africa/Casablanca");
   assert.equal(saved.at(-1).method, 21);
 });
+
+test("settings window height respects the screen and the content", async () => {
+  // The module below ran once in the previous test; the import is cached, so
+  // this only grabs the pure helper exported alongside the form handlers.
+  const { settingsWindowHeight } = await import("./settings.js");
+  assert.equal(settingsWindowHeight(354.25, 900), 355); // round the content up
+  assert.equal(settingsWindowHeight(800, 700), 684); // 700 − 16 px margin
+  assert.equal(settingsWindowHeight(120, 900), 300); // never below the minimum
+  assert.equal(settingsWindowHeight(500, 2000), 500); // fit the content
+  assert.equal(settingsWindowHeight(900, 2000), 740); // never above the cap
+  assert.equal(settingsWindowHeight(500, 280), 300); // tiny screen -> minimum
+  assert.equal(settingsWindowHeight(500, NaN), 500); // unknown monitor -> content
+});

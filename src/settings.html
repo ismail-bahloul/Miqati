@@ -8,8 +8,8 @@
 </head>
 <body>
   <div id="wrap">
-    <h1 id="i-title">Réglages</h1>
-    <form id="settings-form">
+    <h1 id="i-title" class="sr-only">Réglages</h1>
+    <form id="settings-form" aria-labelledby="i-title">
     <label>
       <span id="i-city">Ville</span>
       <div class="city-row">
@@ -60,7 +60,7 @@
       </label>
     </div>
 
-    <label class="row">
+    <label>
       <span id="i-notify">Rappels</span>
       <select id="notify-mode">
         <option value="off">Désactivés</option>
@@ -70,7 +70,7 @@
       </select>
     </label>
 
-    <label class="row hidden" id="notify-minutes-row">
+    <label class="hidden" id="notify-minutes-row">
       <span id="i-notifyminutes">Délai du rappel</span>
       <select id="notify-before-minutes">
         <option value="5">5 min</option>
@@ -81,9 +81,11 @@
       </select>
     </label>
 
+    <section class="preferences" aria-labelledby="i-preferences">
+    <h2 id="i-preferences">Application</h2>
     <label class="check">
       <input type="checkbox" id="autostart" />
-      <span id="i-autostart">Démarrer avec Windows</span>
+      <span id="i-autostart">Lancer à l’ouverture de session</span>
     </label>
     <label class="check">
       <input type="checkbox" id="start-hidden" />
@@ -95,14 +97,16 @@
     </label>
     <label class="check">
       <input type="checkbox" id="offline-mode" />
-      <span id="i-offlinemode">Mode hors ligne (aucune requête réseau automatique)</span>
+      <span id="i-offlinemode">Mode hors ligne</span>
     </label>
+    </section>
 
     <!-- Advanced settings, collapsed by default: the loupe sets everything a
          normal user needs (city, coordinates, timezone, method). -->
     <details id="advanced">
       <summary id="i-advanced">Réglages avancés</summary>
 
+      <div class="advanced-fields">
       <div class="row">
         <label>
           <span id="i-latitude">Latitude</span>
@@ -208,6 +212,7 @@
           <option value="UTC">UTC</option>
         </select>
       </label>
+      </div>
     </details>
 
     <p id="error" class="error hidden"></p>
