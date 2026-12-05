@@ -74,7 +74,12 @@ const $ = (id) => elements.get(id);
 /// Prayer times in minutes since midnight: Fajr 05:00 … Isha 22:00.
 const TIMES = [300, 390, 780, 960, 1230, 1320];
 
-const ipc = { updateTrayCalls: [], statusCalls: 0, sizes: [] };
+const ipc = { updateTrayCalls: [], statusCalls: 0, sizes: [], positions: [] };
+
+/// Current window geometry, shared by the stub window methods. `main.js` must
+/// put the widget back on its anchored bottom-right corner even when the
+/// compositor reports a stale size/position mix.
+const geometry = { x: 0, y: 700, width: 240, height: 60 };
 // Deliberately not a round 3600: starting exactly on a minute boundary would
 // flip the rendered string on the very first tick and hide the dedup.
 let nextRemaining = 3630;
@@ -121,12 +126,22 @@ function installGlobals() {
       window: {
         getCurrentWindow: () => ({
           scaleFactor: async () => 1,
-          outerSize: async () => ({ toLogical: () => ({ width: 300, height: 60 }) }),
-          outerPosition: async () => ({ toLogical: () => ({ x: 0, y: 0 }) }),
+          outerSize: async () => ({
+            toLogical: () => ({ width: geometry.width, height: geometry.height }),
+          }),
+          outerPosition: async () => ({
+            toLogical: () => ({ x: geometry.x, y: geometry.y }),
+          }),
           setSize: async (size) => {
             ipc.sizes.push(size);
+            geometry.width = size.width;
+            geometry.height = size.height;
           },
-          setPosition: async () => {},
+          setPosition: async (pos) => {
+            ipc.positions.push({ x: pos.x, y: pos.y });
+            geometry.x = pos.x;
+            geometry.y = pos.y;
+          },
           onMoved: async () => {},
         }),
       },
@@ -257,10 +272,34 @@ test("a newer release is announced without downloading anything", async () => {
   assert.equal(button.textContent, "Version 0.2.2 disponible");
 });
 
+test("a collapse stays anchored when geometry reads lag behind", async () => {
+  const { resizeAnchored } = await import("./main.js");
+
+  // Compact bar docked above the taskbar: bottom edge at y = 760.
+  geometry.x = 0;
+  geometry.y = 700;
+  geometry.width = 240;
+  geometry.height = 60;
+
+  // Opening the detail view learns the bottom edge (760) and moves the top up.
+  await resizeAnchored(240, 312);
+  assert.deepEqual(ipc.positions.at(-1), { x: 0, y: 448 });
+
+  // While collapsing, the compositor can report the expanded position with the
+  // old compact height. Reading both (448 + 60) would compute a bottom edge of
+  // 508 and leave the bar at y = 448 — the intermittent "it goes up instead of
+  // down" bug. The remembered anchor keeps it on the taskbar.
+  geometry.height = 60;
+  ipc.positions.length = 0;
+  await resizeAnchored(240, 60);
+
+  assert.deepEqual(ipc.positions.at(-1), { x: 0, y: 700 }, "the bar drops back down");
+});
+
 test("the update notice makes room instead of crowding out the footer", async () => {
-  // The notice is one more row inside the fixed-height detail view. Without
-  // growing the window by its pinned height (28 px) plus the flex gap (10 px),
-  // it pushes the Settings / Minimize footer past the bottom edge.
+  // Represent the measured height on a system with a wrapped date and an
+  // update notice. The real frontend must round up to fit the entire panel.
+  $("detail").getBoundingClientRect = () => ({ height: 354.25 });
   $("compact").classList.add("hidden");
   $("detail").classList.remove("hidden");
 
@@ -271,7 +310,7 @@ test("the update notice makes room instead of crowding out the footer", async ()
   assert.equal(ipc.sizes.length, 1, "the detail window was grown once");
   assert.deepEqual(
     { width: ipc.sizes.at(-1).width, height: ipc.sizes.at(-1).height },
-    { width: 240, height: 330 }, // 292 (detail) + 28 (notice) + 10 (gap)
+    { width: 240, height: 355 },
   );
 
   // While the compact bar shows, the notice costs nothing: the bar never grows.
