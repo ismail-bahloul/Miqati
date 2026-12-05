@@ -65,10 +65,7 @@ body {
   gap: 10px;
   white-space: nowrap;
   padding: 8px 12px;
-  /* Fill the widget: on Windows its height is set to the real taskbar height
-     (see main.js), so the bar sits exactly on the taskbar strip. In taller
-     dev windows (WebKitGTK forces a 200 px minimum height on Linux) it stays
-     a full-height bar. */
+  /* Fill the compact window, whose height follows the Windows taskbar when available. */
   height: 100%;
   cursor: default;
 }
@@ -130,37 +127,55 @@ body.alert .compact {
   }
 }
 
+/* The pre-prayer glow is decorative: users who ask for less motion keep the
+   accent border but not the perpetual pulse. */
+@media (prefers-reduced-motion: reduce) {
+  body.alert .compact {
+    animation: none;
+  }
+}
+
 /* ---- Detail view ---- */
 .detail {
   display: flex;
   flex-direction: column;
+  align-self: flex-start;
   gap: 10px;
 }
 
+/* The city owns the full width on its own line, the date sits under it.
+   Side by side, the date ate half the row and names like "Nogent-sur-Marne"
+   were cut in the middle ("Nogent-su…"), which is precisely the information
+   the expanded view is meant to show. */
+/* Title and its meta line share the same left edge: a right-hung date under a
+   left-aligned title reads as a stray line rather than as a subtitle. */
 .detail-header {
   display: flex;
-  justify-content: space-between;
-  align-items: baseline;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
 }
 
 .city {
+  align-self: stretch;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-weight: 600;
   font-size: 14px;
 }
 
 .hijri {
+  overflow-wrap: anywhere;
   font-size: 12px;
   color: var(--text-tertiary);
 }
 
 .detail-list {
-  flex: 1;
   display: flex;
   flex-direction: column;
   gap: 3px;
-  /* Spread the slack evenly between rows instead of leaving a dead gap
-     above the footer buttons. */
-  justify-content: space-between;
 }
 
 .prayer-row {
@@ -205,7 +220,6 @@ body.alert .compact {
   display: flex;
   gap: 8px;
   justify-content: space-between;
-  margin-top: auto;
 }
 
 button.ghost {
@@ -228,11 +242,7 @@ button.ghost:active {
   background: rgba(255, 255, 255, 0.1);
 }
 
-/* "A newer version is available": only revealed once the update check found
-   one, so it never takes room in the normal case. Its height is pinned because
-   main.js reserves it (plus one flex gap) when it appears: the detail window has
-   a fixed height, and the notice would otherwise push the Settings / Minimize
-   footer past its bottom edge. */
+/* "A newer version is available": hidden when there is nothing to announce. */
 button.update {
   width: 100%;
   height: 28px;

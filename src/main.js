@@ -115,6 +115,7 @@ function renderTimes() {
     const row = document.createElement("div");
     row.className = "prayer-row" + (isNext ? " next" : "");
     row.dataset.prayer = key;
+    row.setAttribute("role", "listitem");
     row.innerHTML = `
       <span class="row-name">${label(key)}</span>
       <div style="display:flex;gap:10px;align-items:center">
@@ -124,7 +125,11 @@ function renderTimes() {
     list.appendChild(row);
   });
   $("detail-hijri").textContent = state.hijri;
-  $("detail-city").textContent = state.city || strings().searching;
+  const city = $("detail-city");
+  city.textContent = state.city || strings().searching;
+  // Keep the full name reachable even if an unusually long one is clipped.
+  city.title = state.city || "";
+  fitDetail();
 }
 
 async function refresh() {
@@ -266,21 +271,16 @@ function updateAlert() {
 // while staying narrow enough for small screens; both views share the same
 // font sizes (see styles.css).
 const WIDGET_WIDTH = 240;
-const DETAIL_HEIGHT = 292;
-// `.detail` spaces its children by 10 px and the update notice is one more
-// child (styles.css pins its height), so revealing the notice costs exactly
-// UPDATE_NOTICE_HEIGHT + DETAIL_GAP. Reserving that keeps the Settings /
-// Minimize footer inside the fixed-height detail window.
-const DETAIL_GAP = 10;
-const UPDATE_NOTICE_HEIGHT = 28;
 let COMPACT_HEIGHT = 60;
+let fittedDetailHeight = 0;
 
-// Height the detail view needs right now: taller once the update notice is out.
-function detailHeight() {
-  const notice = $("update-btn").classList.contains("hidden")
-    ? 0
-    : UPDATE_NOTICE_HEIGHT + DETAIL_GAP;
-  return DETAIL_HEIGHT + notice;
+// The detail panel is intrinsically sized, so the measured height includes
+// the actual fonts, wrapped date, optional notice, and footer.
+function fitDetail() {
+  const height = Math.ceil($("detail").getBoundingClientRect().height);
+  if (height === fittedDetailHeight) return;
+  fittedDetailHeight = height;
+  return resizeAnchored(WIDGET_WIDTH, height);
 }
 
 // Size the compact bar to the Windows taskbar height so it fits on the bar
@@ -289,7 +289,12 @@ function detailHeight() {
 async function applyTaskbarMetrics() {
   try {
     const rect = await invoke("get_taskbar_rect");
-    if (!rect) return;
+    if (!rect) {
+      // The webview is laid out now, so use the real window size to dock.
+      await invoke("dock_window");
+      forgetAnchor();
+      return;
+    }
     const win = getCurrentWindow();
     const factor = await win.scaleFactor();
     // rect is in physical pixels; the window uses logical units.
@@ -298,36 +303,58 @@ async function applyTaskbarMetrics() {
     // Re-fit only while showing the compact view, then re-dock so the bar
     // re-aligns against the taskbar (keeps a saved dragged position).
     if (!$("compact").classList.contains("hidden")) {
-      await win.setSize(new LogicalSize(WIDGET_WIDTH, height));
-      invoke("dock_window").catch(() => {});
+      await resizeAnchored(WIDGET_WIDTH, height);
+      await invoke("dock_window").catch(() => {});
+      forgetAnchor();
     }
   } catch {}
 }
 
+// The compositor applies setSize/setPosition asynchronously, so a second resize
+// started before the first settles can read the height of one state and the
+// position of another. Collapsing right after expanding then computed the wrong
+// bottom edge and left the compact bar ~250 px too high instead of dropping it
+// onto the taskbar. Resizes are serialized, and the bottom-right corner is
+// remembered after the first read instead of being re-read on every step.
+let resizeQueue = Promise.resolve();
+let bottomRight = null; // logical bottom-right corner
+let anchorScale = null; // DPI at which `bottomRight` was measured
+
+/// Forget the remembered corner after the window was moved by something else
+/// (user drag, tray re-dock, reset position). The next resize re-measures it.
+function forgetAnchor() {
+  bottomRight = null;
+  anchorScale = null;
+}
+
 // Resize the widget, keeping its bottom-right corner anchored (it grows up &
 // left from the taskbar corner), so a taller view never gets pushed off-screen.
-async function resizeAnchored(width, height) {
-  const win = getCurrentWindow();
-  try {
-    const before = await win.outerSize();
-    const pos = await win.outerPosition();
+// Sizes are in LOGICAL pixels: the CSS is laid out in logical units, so the
+// widget keeps its real width at any DPI (100/125/150 %). Using physical pixels
+// here shrank it and made the content overlap on scaled displays.
+export async function resizeAnchored(width, height) {
+  const run = async () => {
+    const win = getCurrentWindow();
     const factor = await win.scaleFactor();
-    // Sizes in LOGICAL pixels: the CSS is laid out in logical units, so the
-    // widget keeps its real width at any DPI (100/125/150 %). Using physical
-    // pixels here shrank it and made the content overlap on scaled displays.
-    const size = new LogicalSize(width, height);
-    await win.setSize(size);
-    const b = before.toLogical(factor);
-    const p = pos.toLogical(factor);
+    if (!bottomRight || anchorScale !== factor) {
+      const [outer, pos] = await Promise.all([
+        win.outerSize(),
+        win.outerPosition(),
+      ]);
+      const size = outer.toLogical(factor);
+      const at = pos.toLogical(factor);
+      bottomRight = { x: at.x + size.width, y: at.y + size.height };
+      anchorScale = factor;
+    }
+    await win.setSize(new LogicalSize(width, height));
     await win.setPosition(
-      new LogicalPosition(
-        p.x - (size.width - b.width),
-        p.y - (size.height - b.height)
-      )
+      new LogicalPosition(bottomRight.x - width, bottomRight.y - height)
     );
-  } catch {
-    // Resize/position failures are non-fatal (e.g. permissions missing).
-  }
+  };
+  // Chain the operations, but keep the queue alive after a failed resize.
+  const next = resizeQueue.then(run, run);
+  resizeQueue = next.catch(() => {});
+  return resizeQueue;
 }
 
 async function toggleView() {
@@ -336,9 +363,12 @@ async function toggleView() {
   const goingDetail = !compact.classList.contains("hidden");
   compact.classList.toggle("hidden", goingDetail);
   detail.classList.toggle("hidden", !goingDetail);
-  if (goingDetail) renderTimes();
-
-  await resizeAnchored(WIDGET_WIDTH, goingDetail ? detailHeight() : COMPACT_HEIGHT);
+  if (goingDetail) {
+    renderTimes();
+    return;
+  }
+  fittedDetailHeight = 0;
+  await resizeAnchored(WIDGET_WIDTH, COMPACT_HEIGHT);
 }
 
 // Drag to move the widget, while keeping click-to-expand. A press is a
@@ -430,6 +460,9 @@ $("detail").addEventListener("click", (e) => {
 getCurrentWindow()
   .onMoved(({ payload }) => {
     if (!dragging) return; // ignore programmatic moves (dock, view resize)
+    // The user moved the widget: the remembered bottom edge is stale until the
+    // next resize measures the new position.
+    forgetAnchor();
     lastDragPos = payload;
     if (dragSaveTimer) clearTimeout(dragSaveTimer);
     dragSaveTimer = setTimeout(saveDragPosition, 250);
@@ -450,10 +483,8 @@ async function checkUpdate() {
     button.textContent = label("update").replace("{v}", found.version);
     button.title = button.textContent;
     button.classList.remove("hidden");
-    // Make room for the notice if the detail view is already open, so it never
-    // pushes the footer buttons out of the fixed-height window.
     if (!$("detail").classList.contains("hidden")) {
-      await resizeAnchored(WIDGET_WIDTH, detailHeight());
+      await fitDetail();
     }
   } catch {}
 }
@@ -489,6 +520,9 @@ function init() {
     clearTimeout(hidePending);
     document.body.style.transition = "opacity 200ms ease-in";
     document.body.style.opacity = "1";
+    // Showing re-docks the widget (tray click / reset): re-measure the anchor
+    // before the next resize instead of trusting the pre-hide corner.
+    forgetAnchor();
   });
 
   // Kick off + tick the countdown. The offline flag is read first so the very
@@ -506,4 +540,3 @@ function init() {
 }
 
 init();
-
