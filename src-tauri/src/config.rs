@@ -145,6 +145,12 @@ impl Default for PrayerConfig {
     }
 }
 
+/// AlAdhan calculation-method ids understood by the backend. Ids 6 and 15 are
+/// unused in the upstream table; anything else must not be trusted.
+fn is_valid_method(method: u8) -> bool {
+    matches!(method, 0..=5 | 7..=14 | 16..=23)
+}
+
 /// Parse a `PrayerConfig` from a JSON value **field by field**, falling back to
 /// the default for any field that is missing or has an unexpected type/range.
 ///
@@ -170,17 +176,43 @@ fn from_value_lenient(v: &serde_json::Value) -> PrayerConfig {
             .unwrap_or(fallback)
     };
 
+    // Sanitize the fields whose value ends up driving behaviour, not just
+    // display: an out-of-range value must not survive a hand edit. Unknown
+    // values fall back to the built-in default rather than being clamped to an
+    // unrelated neighbour (clamping `school: 9` to 1 would silently pick the
+    // Hanafi rule).
+    let method = get_u8("method", d.method);
+    let method = if is_valid_method(method) {
+        method
+    } else {
+        d.method
+    };
+    let school = get_u8("school", d.school);
+    let school = if school <= 1 { school } else { d.school };
+    let high_lat_rule = get_u8("high_lat_rule", d.high_lat_rule);
+    let high_lat_rule = if high_lat_rule <= 2 {
+        high_lat_rule
+    } else {
+        d.high_lat_rule
+    };
+    let language = get_string("language", d.language.clone());
+    let language = if matches!(language.as_str(), "fr" | "en" | "ar") {
+        language
+    } else {
+        d.language.clone()
+    };
+
     PrayerConfig {
-        method: get_u8("method", d.method),
-        school: get_u8("school", d.school),
-        high_lat_rule: get_u8("high_lat_rule", d.high_lat_rule),
-        language: get_string("language", d.language),
+        method,
+        school,
+        high_lat_rule,
+        language,
         hour12: get_bool("hour12", d.hour12),
         coordinates: v.get("coordinates").and_then(|c| {
-            Some(Coordinates {
-                lat: c.get("lat")?.as_f64()?,
-                lon: c.get("lon")?.as_f64()?,
-            })
+            let lat = c.get("lat")?.as_f64()?;
+            let lon = c.get("lon")?.as_f64()?;
+            ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon))
+                .then_some(Coordinates { lat, lon })
         }),
         city: get_string("city", d.city),
         autostart: get_bool("autostart", d.autostart),
@@ -198,18 +230,24 @@ fn from_value_lenient(v: &serde_json::Value) -> PrayerConfig {
         }),
         notify_at_time: get_bool("notify_at_time", d.notify_at_time),
         notify_before: get_bool("notify_before", d.notify_before),
-        notify_before_minutes: get_u8("notify_before_minutes", d.notify_before_minutes),
+        notify_before_minutes: get_u8("notify_before_minutes", d.notify_before_minutes)
+            .clamp(1, 60),
         offsets: v
             .get("offsets")
             .map(|o| {
-                let get = |key: &str| o.get(key).and_then(|x| x.as_i64());
+                let get = |key: &str| {
+                    o.get(key)
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(0)
+                        .clamp(-60, 60) as i16
+                };
                 PrayerOffsets {
-                    fajr: get("fajr").unwrap_or(0) as i16,
-                    sunrise: get("sunrise").unwrap_or(0) as i16,
-                    dhuhr: get("dhuhr").unwrap_or(0) as i16,
-                    asr: get("asr").unwrap_or(0) as i16,
-                    maghrib: get("maghrib").unwrap_or(0) as i16,
-                    isha: get("isha").unwrap_or(0) as i16,
+                    fajr: get("fajr"),
+                    sunrise: get("sunrise"),
+                    dhuhr: get("dhuhr"),
+                    asr: get("asr"),
+                    maghrib: get("maghrib"),
+                    isha: get("isha"),
                 }
             })
             .unwrap_or(d.offsets),
@@ -253,7 +291,13 @@ pub fn save(cfg: &PrayerConfig) -> std::io::Result<()> {
     }
 
     let text = serde_json::to_string_pretty(cfg)?;
-    std::fs::write(main, text)
+    // Write to a temporary file, then rename: a crash or a full disk during
+    // the write leaves the previous `config.json` intact instead of truncating
+    // it. `rename` replaces the destination atomically on both Unix and
+    // Windows.
+    let tmp = config_dir().join("config.json.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, main)
 }
 
 #[cfg(test)]
@@ -301,8 +345,35 @@ mod tests {
         assert_eq!(cfg.city, "Tétouan");
         assert_eq!(cfg.timezone.as_deref(), Some("Africa/Casablanca"));
         assert!(cfg.coordinates.is_some());
-        // The bad field is clamped rather than dropping everything.
-        assert_eq!(cfg.notify_before_minutes, 255);
+        // The bad field is clamped to the valid range (1–60) rather than
+        // dropping everything or keeping a reminder lead of four hours.
+        assert_eq!(cfg.notify_before_minutes, 60);
+    }
+
+    #[test]
+    fn invalid_values_are_sanitized_on_load() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"school":9,"high_lat_rule":7,"language":"xx","method":99,
+                "notify_before_minutes":0,
+                "coordinates":{"lat":123.0,"lon":2.0},
+                "offsets":{"fajr":999,"isha":-999}}"#,
+        )
+        .unwrap();
+        let cfg = from_value_lenient(&v);
+        // Unknown enumerations fall back to the built-in default, not to an
+        // arbitrary neighbour.
+        assert_eq!(cfg.method, 12);
+        assert_eq!(cfg.school, 0);
+        assert_eq!(cfg.high_lat_rule, 2);
+        assert_eq!(cfg.language, "fr");
+        // A reminder lead below the valid range is raised to the minimum.
+        assert_eq!(cfg.notify_before_minutes, 1);
+        // Impossible coordinates are dropped: the app then asks for a city
+        // instead of computing NaNs.
+        assert!(cfg.coordinates.is_none());
+        // Per-prayer offsets are clamped to ±60 minutes.
+        assert_eq!(cfg.offsets.fajr, 60);
+        assert_eq!(cfg.offsets.isha, -60);
     }
 
     #[test]

@@ -236,7 +236,7 @@ pub(crate) fn compute_status_payload(
 /// Tauri entry point: compute status from the configured location and "now".
 #[tauri::command]
 pub fn get_status(state: tauri::State<AppState>) -> Result<StatusPayload, String> {
-    let cfg = state.cfg.lock().unwrap().clone();
+    let cfg = state.cfg().clone();
     compute_status_payload(&cfg, Local::now())
 }
 
@@ -263,7 +263,7 @@ pub fn open_settings(app: tauri::AppHandle) -> Result<(), String> {
 /// Return the current configuration (used by the settings window).
 #[tauri::command]
 pub fn get_config(state: tauri::State<AppState>) -> Result<config::PrayerConfig, String> {
-    Ok(state.cfg.lock().unwrap().clone())
+    Ok(state.cfg().clone())
 }
 
 /// Carry over the fields that are **not** part of the settings form.
@@ -291,7 +291,7 @@ pub fn set_config(
     mut cfg: config::PrayerConfig,
     only_if_unconfigured: Option<bool>,
 ) -> Result<(), String> {
-    let mut current = state.cfg.lock().unwrap();
+    let mut current = state.cfg();
     let previous = current.clone();
     let auto_configuring = only_if_unconfigured.unwrap_or(false);
     if auto_configuring {
@@ -377,25 +377,59 @@ pub fn get_taskbar_rect() -> Option<[i32; 4]> {
 /// called by the frontend after a drag gesture ends.
 #[tauri::command]
 pub fn save_window_position(state: tauri::State<AppState>, x: f64, y: f64) -> Result<(), String> {
-    let mut cfg = state.cfg.lock().unwrap();
+    let mut cfg = state.cfg();
     cfg.window_position = Some(config::WindowPosition { x, y });
     config::save(&cfg).map_err(|e| e.to_string())
+}
+
+/// Pick the message matching the app language. Keeps validation errors — which
+/// are shown verbatim in the settings window — in the same language as the UI.
+fn tr<'a>(lang: &str, fr: &'a str, en: &'a str, ar: &'a str) -> &'a str {
+    match lang {
+        "en" => en,
+        "ar" => ar,
+        _ => fr,
+    }
 }
 
 fn validate_config(cfg: &config::PrayerConfig) -> Result<(), String> {
     if let Some(c) = cfg.coordinates {
         if !(-90.0..=90.0).contains(&c.lat) || !(-180.0..=180.0).contains(&c.lon) {
-            return Err("Coordonnées invalides (lat ∈ [-90, 90], lon ∈ [-180, 180])".into());
+            return Err(tr(
+                &cfg.language,
+                "Coordonnées invalides (lat ∈ [-90, 90], lon ∈ [-180, 180])",
+                "Invalid coordinates (lat ∈ [-90, 90], lon ∈ [-180, 180])",
+                "إحداثيات غير صالحة (خط العرض من −90 إلى 90، وخط الطول من −180 إلى 180)",
+            )
+            .into());
         }
     }
     if !matches!(cfg.language.as_str(), "fr" | "en" | "ar") {
-        return Err("Langue invalide".into());
+        return Err(tr(
+            &cfg.language,
+            "Langue invalide",
+            "Invalid language",
+            "لغة غير صالحة",
+        )
+        .into());
     }
     if cfg.school > 1 || cfg.high_lat_rule > 2 {
-        return Err("Réglage école / hautes latitudes invalide".into());
+        return Err(tr(
+            &cfg.language,
+            "Réglage école / hautes latitudes invalide",
+            "Invalid school / high-latitude setting",
+            "إعداد المدرسة أو خطوط العرض العالية غير صالح",
+        )
+        .into());
     }
     if !(1..=60).contains(&cfg.notify_before_minutes) {
-        return Err("Délai de rappel invalide (1–60 minutes)".into());
+        return Err(tr(
+            &cfg.language,
+            "Délai de rappel invalide (1–60 minutes)",
+            "Invalid reminder lead time (1–60 minutes)",
+            "مدة التذكير غير صالحة (1–60 دقيقة)",
+        )
+        .into());
     }
     let o = cfg.offsets;
     for (name, v) in [
@@ -407,11 +441,21 @@ fn validate_config(cfg: &config::PrayerConfig) -> Result<(), String> {
         ("Isha", o.isha),
     ] {
         if !(-60..=60).contains(&v) {
-            return Err(format!("Décalage {name} invalide (−60 à +60 minutes)"));
+            return Err(match cfg.language.as_str() {
+                "en" => format!("Invalid {name} offset (−60 to +60 minutes)"),
+                "ar" => format!("إزاحة {name} غير صالحة (−60 إلى +60 دقيقة)"),
+                _ => format!("Décalage {name} invalide (−60 à +60 minutes)"),
+            });
         }
     }
     if !(-2..=2).contains(&cfg.hijri_adjust) {
-        return Err("Ajustement de la date hégirienne invalide (−2 à +2 jours)".into());
+        return Err(tr(
+            &cfg.language,
+            "Ajustement de la date hégirienne invalide (−2 à +2 jours)",
+            "Invalid Hijri date adjustment (−2 to +2 days)",
+            "تعديل التاريخ الهجري غير صالح (−2 إلى +2 أيام)",
+        )
+        .into());
     }
     Ok(())
 }
@@ -485,12 +529,21 @@ fn ip_api_lang(language: &str) -> &'static str {
 /// Refused in offline mode: the widget never reaches the network on its own.
 /// This is an explicit user action (the settings button), but offline mode is
 /// an explicit promise, so it wins.
-#[tauri::command]
+///
+/// `async` on a synchronous body runs it on Tauri's blocking threadpool: the
+/// lookup can wait up to 8 s, and a plain command would freeze the UI meanwhile.
+#[tauri::command(async)]
 pub fn detect_location(state: tauri::State<AppState>) -> Result<DetectedLocation, String> {
     let language = {
-        let cfg = state.cfg.lock().unwrap();
+        let cfg = state.cfg();
         if cfg.offline_mode {
-            return Err("Mode hors ligne activé : la détection de position est désactivée".into());
+            return Err(tr(
+                &cfg.language,
+                "Mode hors ligne activé : la détection de position est désactivée",
+                "Offline mode is on: location detection is disabled",
+                "وضع عدم الاتصال مفعّل: تحديد الموقع معطّل",
+            )
+            .into());
         }
         cfg.language.clone()
     };

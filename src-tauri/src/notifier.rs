@@ -155,8 +155,8 @@ pub fn spawn(app: AppHandle) {
 
             let cfg = {
                 let state = app.state::<AppState>();
-                let Ok(cfg) = state.cfg.lock() else { continue };
-                cfg.clone()
+                let cfg = state.cfg().clone();
+                cfg
             };
             if !cfg.notify_at_time && !cfg.notify_before {
                 scheduler.reset();
