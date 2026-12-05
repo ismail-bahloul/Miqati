@@ -282,19 +282,43 @@ fn preserve_hidden_fields(cfg: &mut config::PrayerConfig, previous: &config::Pra
     cfg.hijri_adjust = previous.hijri_adjust;
 }
 
-/// Validate and persist a configuration submitted by the settings window,
+/// Persist settings or apply a first-launch location if it is still needed,
 /// keeping the OS autostart entry in sync.
 #[tauri::command]
 pub fn set_config(
     app: tauri::AppHandle,
     state: tauri::State<AppState>,
     mut cfg: config::PrayerConfig,
+    only_if_unconfigured: Option<bool>,
 ) -> Result<(), String> {
-    validate_config(&cfg)?;
+    let mut current = state.cfg.lock().unwrap();
+    let previous = current.clone();
+    let auto_configuring = only_if_unconfigured.unwrap_or(false);
+    if auto_configuring {
+        if previous.coordinates.is_some() || previous.offline_mode {
+            return Ok(());
+        }
+        // The lookup may have started before the user changed preferences.
+        cfg = config::PrayerConfig {
+            coordinates: cfg.coordinates,
+            city: cfg.city,
+            timezone: cfg.timezone,
+            method: cfg.method,
+            ..previous.clone()
+        };
+    } else if cfg.coordinates.is_none() && previous.coordinates.is_some() {
+        // A settings form opened before location detection should still be
+        // able to save preferences without clearing the newly found location.
+        cfg.coordinates = previous.coordinates;
+        cfg.city.clone_from(&previous.city);
+        cfg.timezone.clone_from(&previous.timezone);
+        cfg.method = previous.method;
+    }
 
-    let previous = state.cfg.lock().unwrap().clone();
+    validate_config(&cfg)?;
     preserve_hidden_fields(&mut cfg, &previous);
     let always_on_top = cfg.always_on_top;
+    let language = cfg.language.clone();
 
     // Keep the OS autostart entry in sync with the setting.
     if previous.autostart != cfg.autostart {
@@ -308,7 +332,8 @@ pub fn set_config(
     }
 
     config::save(&cfg).map_err(|e| e.to_string())?;
-    *state.cfg.lock().unwrap() = cfg;
+    *current = cfg.clone();
+    drop(current);
 
     // Reflect the always-on-top preference on the widget right away.
     if let Some(w) = app.get_webview_window(crate::MAIN_WINDOW) {
@@ -317,11 +342,13 @@ pub fn set_config(
 
     // Tell the widget to refresh right away (language, 12/24 h, times).
     let _ = app.emit_to(crate::MAIN_WINDOW, "config-changed", ());
+    if auto_configuring {
+        let _ = app.emit_to("settings", "location-auto-configured", &cfg);
+    }
 
     // The native tray menu and the settings window title are Rust-side, so
     // they do not follow the frontend language by themselves: refresh them
     // when the language changes.
-    let language = state.cfg.lock().unwrap().language.clone();
     if previous.language != language {
         let _ = crate::tray::apply_tray_menu(&app, &language);
         if let Some(settings) = app.get_webview_window("settings") {
@@ -356,13 +383,10 @@ pub fn save_window_position(state: tauri::State<AppState>, x: f64, y: f64) -> Re
 }
 
 fn validate_config(cfg: &config::PrayerConfig) -> Result<(), String> {
-    match cfg.coordinates {
-        Some(c) => {
-            if !(-90.0..=90.0).contains(&c.lat) || !(-180.0..=180.0).contains(&c.lon) {
-                return Err("Coordonnées invalides (lat ∈ [-90, 90], lon ∈ [-180, 180])".into());
-            }
+    if let Some(c) = cfg.coordinates {
+        if !(-90.0..=90.0).contains(&c.lat) || !(-180.0..=180.0).contains(&c.lon) {
+            return Err("Coordonnées invalides (lat ∈ [-90, 90], lon ∈ [-180, 180])".into());
         }
-        None => return Err("Indiquez une ville (latitude/longitude requises)".into()),
     }
     if !matches!(cfg.language.as_str(), "fr" | "en" | "ar") {
         return Err("Langue invalide".into());
@@ -759,8 +783,16 @@ mod tests {
             lon: 200.0,
         });
         assert!(validate_config(&cfg).is_err());
-        cfg.coordinates = None;
-        assert!(validate_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn validate_accepts_preferences_without_coordinates() {
+        let cfg = config::PrayerConfig {
+            language: "ar".into(),
+            offline_mode: true,
+            ..config::PrayerConfig::default()
+        };
+        assert!(validate_config(&cfg).is_ok());
     }
 
     #[test]

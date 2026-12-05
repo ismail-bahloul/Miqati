@@ -173,6 +173,8 @@ async function loadOfflineMode() {
   try {
     const cfg = await invoke("get_config");
     offlineMode = !!cfg.offline_mode;
+    state.language = cfg.language;
+    applyLang();
   } catch {}
 }
 
@@ -186,7 +188,7 @@ async function autoConfigure() {
     cfg.coordinates = { lat: loc.lat, lon: loc.lon };
     cfg.timezone = loc.timezone || null;
     cfg.method = loc.method;
-    await invoke("set_config", { cfg });
+    await invoke("set_config", { cfg, onlyIfUnconfigured: true });
     refresh();
   } catch {
     // Offline or detection failed: keep the prompt (retries on next refresh).
@@ -471,8 +473,7 @@ function init() {
 
   // Refresh right away when the settings window saves new values.
   listen("config-changed", () => {
-    loadOfflineMode();
-    refresh();
+    loadOfflineMode().then(refresh);
   }).catch(() => {});
 
   // Smooth fade when the tray toggles the window: fade out, then ask the
@@ -505,5 +506,4 @@ function init() {
 }
 
 init();
-
 
