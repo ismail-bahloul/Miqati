@@ -4,7 +4,7 @@ import { buildIndex, search, countryName } from "./cities.js";
 import { checkForUpdate } from "./update.js";
 
 const { invoke } = window.__TAURI__.core;
-const { getCurrentWindow } = window.__TAURI__.window;
+const { currentMonitor, getCurrentWindow } = window.__TAURI__.window;
 const { listen } = window.__TAURI__.event;
 
 const $ = (id) => document.getElementById(id);
@@ -15,7 +15,8 @@ const LANG = {
     locate: "Utiliser ma position", method: "Méthode de calcul", school: "École (Asr)",
     highLat: "Règle hautes latitudes", language: "Langue", hourFormat: "Format de l'heure",
     timezone: "Fuseau horaire",
-    autostart: "Démarrer avec Windows", startHidden: "Démarrer masqué (prochain démarrage)",
+    preferences: "Application",
+    autostart: "Lancer à l’ouverture de session", startHidden: "Démarrer masqué (prochain démarrage)",
     alwaysOnTop: "Toujours au premier plan",
     notify: "Rappels",
     notifyOff: "Désactivés",
@@ -24,7 +25,7 @@ const LANG = {
     notifyBoth: "À l'heure et avant",
     notifyMinutes: "Délai du rappel",
     advanced: "Réglages avancés",
-    offlineMode: "Mode hors ligne (aucune requête réseau automatique)",
+    offlineMode: "Mode hors ligne",
     offlineLocate: "Fait une requête réseau (désactivé en mode hors ligne)",
     close: "Fermer", saved: "✓ Enregistré", positionError: "Impossible de déterminer la position : ",
     cityPlaceholder: "Rechercher une ville…",
@@ -47,7 +48,8 @@ const LANG = {
     locate: "Use my location", method: "Calculation method", school: "School (Asr)",
     highLat: "High latitude rule", language: "Language", hourFormat: "Time format",
     timezone: "Timezone",
-    autostart: "Start with Windows", startHidden: "Start hidden (next launch)",
+    preferences: "Application",
+    autostart: "Launch at sign-in", startHidden: "Start hidden (next launch)",
     alwaysOnTop: "Always on top",
     notify: "Reminders",
     notifyOff: "Off",
@@ -56,7 +58,7 @@ const LANG = {
     notifyBoth: "At and before prayer",
     notifyMinutes: "Reminder lead time",
     advanced: "Advanced settings",
-    offlineMode: "Offline mode (no automatic network request)",
+    offlineMode: "Offline mode",
     offlineLocate: "Makes a network request (disabled in offline mode)",
     close: "Close", saved: "✓ Saved", positionError: "Unable to determine position: ",
     cityPlaceholder: "Search a city…",
@@ -79,7 +81,8 @@ const LANG = {
     locate: "استخدام موقعي", method: "طريقة الحساب", school: "المدرسة (العصر)",
     highLat: "قاعدة خطوط العرض العالية", language: "اللغة", hourFormat: "صيغة الوقت",
     timezone: "المنطقة الزمنية",
-    autostart: "التشغيل مع ويندوز", startHidden: "تشغيل مخفي (عند الإقلاع)",
+    preferences: "التطبيق",
+    autostart: "التشغيل عند تسجيل الدخول", startHidden: "تشغيل مخفي (عند الإقلاع)",
     alwaysOnTop: "دائمًا في المقدمة",
     notify: "التذكيرات",
     notifyOff: "معطّلة",
@@ -88,7 +91,7 @@ const LANG = {
     notifyBoth: "عند الوقت وقبله",
     notifyMinutes: "مدة التذكير",
     advanced: "إعدادات متقدمة",
-    offlineMode: "وضع عدم الاتصال (لا طلبات شبكة تلقائية)",
+    offlineMode: "وضع عدم الاتصال",
     offlineLocate: "يُجري طلب شبكة (معطّل في وضع عدم الاتصال)",
     close: "إغلاق", saved: "✓ تم الحفظ", positionError: "تعذر تحديد الموقع: ",
     cityPlaceholder: "ابحث عن مدينة…",
@@ -141,6 +144,7 @@ function applyLang(lang) {
   set("i-hour", t.hourFormat);
   set("i-timezone", t.timezone);
   set("i-autostart", t.autostart);
+  set("i-preferences", t.preferences);
   set("i-starthidden", t.startHidden);
   set("i-alwaysontop", t.alwaysOnTop);
   set("i-notify", t.notify);
@@ -523,6 +527,64 @@ document.querySelector("#settings-form").addEventListener("submit", (e) => e.pre
 initCityPicker();
 loadCities();
 
+// Bounds for the auto-sized settings window. Exported so the clamping rules
+// (small screens, unknown content height) can be unit-tested without a DOM.
+const SETTINGS_MIN_HEIGHT = 300;
+const SETTINGS_MAX_HEIGHT = 740;
+
+export function settingsWindowHeight(contentHeight, availableHeight) {
+  if (!Number.isFinite(contentHeight)) return SETTINGS_MIN_HEIGHT;
+  const upper = Number.isFinite(availableHeight)
+    ? Math.max(
+        SETTINGS_MIN_HEIGHT,
+        Math.min(SETTINGS_MAX_HEIGHT, Math.floor(availableHeight - 16))
+      )
+    : SETTINGS_MAX_HEIGHT;
+  return Math.min(Math.max(SETTINGS_MIN_HEIGHT, Math.ceil(contentHeight)), upper);
+}
+
+async function fitSettingsWindow(contentHeight) {
+  const { LogicalSize, PhysicalPosition } = window.__TAURI__.dpi;
+  const win = getCurrentWindow();
+  const [inner, outer, position, scale, monitor] = await Promise.all([
+    win.innerSize(),
+    win.outerSize().catch(() => null),
+    win.outerPosition().catch(() => null),
+    win.scaleFactor(),
+    currentMonitor().catch(() => null),
+  ]);
+  const frameHeight = outer ? Math.max(0, outer.height - inner.height) : 0;
+  const area = monitor?.workArea;
+  const available = area ? (area.size.height - frameHeight) / scale : window.screen.availHeight - 48;
+  const height = settingsWindowHeight(contentHeight, available);
+  if (height === Math.round(inner.height / scale)) return;
+
+  await win.setSize(new LogicalSize(inner.width / scale, height));
+  if (area && position) {
+    const bottom = area.position.y + area.size.height;
+    const latestTop = bottom - Math.ceil(height * scale) - frameHeight;
+    const y = Math.max(area.position.y, Math.min(position.y, latestTop));
+    if (y !== position.y) await win.setPosition(new PhysicalPosition(position.x, y));
+  }
+}
+
+function observeSettingsHeight() {
+  if (typeof ResizeObserver !== "function") return;
+  const wrap = $("wrap");
+  let lastHeight = 0;
+  let resize = Promise.resolve();
+  new ResizeObserver(() => {
+    const { width, height } = wrap.getBoundingClientRect();
+    const pixels = Math.ceil(height);
+    if (!width || !pixels || pixels === lastHeight) return;
+    lastHeight = pixels;
+    // Do not let an earlier resize finish after a more recent content change.
+    resize = resize.then(() => {
+      if (pixels === lastHeight) return fitSettingsWindow(pixels);
+    }).catch(() => {}); // The document can still scroll if native resizing fails.
+  }).observe(wrap);
+}
+
 listen("location-auto-configured", ({ payload }) => {
   if ($("lat").value !== "" || $("lon").value !== "") return;
   fillLocation(payload);
@@ -531,5 +593,6 @@ listen("location-auto-configured", ({ payload }) => {
 
 invoke("get_config")
   .then(fill)
+  .then(observeSettingsHeight)
   .then(loadVersion)
   .catch((err) => showError(String(err)));
